@@ -8,6 +8,7 @@ export * from "./domain/tarificadorReservas";
 export * from "./domain/recordatoriosNoShow";
 export * from "./domain/paquetesSesiones";
 export * from "./domain/recursosFisicos";
+export * from "./domain/optimizadorHuecosAgenda";
 export * from "./domain/usecases/AsignarEspecialistaOptimoUseCase";
 export * from "./domain/usecases/CotizarReservaUseCase";
 export * from "./domain/usecases/PlanificarRecordatoriosCitaUseCase";
