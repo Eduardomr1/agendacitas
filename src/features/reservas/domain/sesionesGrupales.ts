@@ -628,3 +628,626 @@ export function calcularPrecioInscripcionGrupal(
     distribucionPorAsiento: distribuirCentavosSinDeriva(totalNetoCentavos, cupos),
   };
 }
+
+export type MotivoRechazoReservaGrupal =
+  | "SESION_INVALIDA"
+  | "NEGOCIO_NO_COINCIDE"
+  | "DATOS_INSCRIPCION_INVALIDOS"
+  | "SESION_CANCELADA"
+  | "SESION_FINALIZADA"
+  | "INSCRIPCIONES_CERRADAS"
+  | "CAPACIDAD_MAXIMA_EXCEDIDA"
+  | "INSCRIPCION_DUPLICADA"
+  | "CUPO_INSUFICIENTE"
+  | "LISTA_ESPERA_LLENA";
+
+export interface SolicitudReservaCupoGrupal {
+  readonly sesion: SesionGrupal;
+  readonly negocioId?: string;
+  readonly inscripcionId?: string;
+  readonly clienteNombre: string;
+  readonly clienteEmail: string;
+  readonly clienteTelefono?: string;
+  readonly cuposSolicitados: number;
+  readonly ahora: Date;
+  readonly estrategiaCupoInsuficiente?: EstrategiaCupoInsuficiente;
+  readonly prioridadManual?: number;
+  readonly permitirMultiplesInscripcionesPorEmail?: boolean;
+}
+
+export interface ResultadoReservaCupoGrupal {
+  readonly exito: boolean;
+  readonly sesionActualizada: SesionGrupal | null;
+  readonly inscripcionGenerada: InscripcionGrupal | null;
+  readonly cuposConfirmados: number;
+  readonly cuposEnEspera: number;
+  readonly desglosePrecioConfirmados: DesglosePrecioGrupal | null;
+  readonly desglosePrecioTotalEstimado: DesglosePrecioGrupal | null;
+  readonly resumenCapacidad: ResumenCapacidadSesionGrupal;
+  readonly motivoRechazo?: MotivoRechazoReservaGrupal;
+  readonly detalle?: string;
+}
+
+export interface SolicitudCancelacionGrupal {
+  readonly sesion: SesionGrupal;
+  readonly inscripcionId: string;
+  readonly ahora: Date;
+  readonly cuposACancelar?: number;
+  readonly soloCancelarEnEspera?: boolean;
+  readonly promoverListaEspera?: boolean;
+}
+
+export interface PromocionListaEsperaGrupal {
+  readonly inscripcionId: string;
+  readonly clienteEmail: string;
+  readonly cuposPromovidos: number;
+  readonly estadoAnterior: EstadoInscripcionGrupal;
+  readonly estadoNuevo: EstadoInscripcionGrupal;
+  readonly desglosePrecioActualizado: DesglosePrecioGrupal;
+}
+
+export interface ResultadoCancelacionGrupal {
+  readonly exito: boolean;
+  readonly sesionActualizada: SesionGrupal | null;
+  readonly inscripcionActualizada: InscripcionGrupal | null;
+  readonly cuposConfirmadosLiberados: number;
+  readonly cuposEsperaCancelados: number;
+  readonly cuposPromovidosDesdeEspera: number;
+  readonly promocionesRealizadas: readonly PromocionListaEsperaGrupal[];
+  readonly resumenCapacidad: ResumenCapacidadSesionGrupal;
+  readonly motivoRechazo?:
+    | "SESION_INVALIDA"
+    | "INSCRIPCION_NO_ENCONTRADA"
+    | "INSCRIPCION_YA_CANCELADA"
+    | "CANTIDAD_CANCELACION_INVALIDA";
+  readonly detalle?: string;
+}
+
+const REGEX_EMAIL_GRUPAL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function construirRechazoReserva(
+  sesion: SesionGrupal,
+  ahora: Date,
+  motivoRechazo: MotivoRechazoReservaGrupal,
+  detalle: string
+): ResultadoReservaCupoGrupal {
+  return {
+    exito: false,
+    sesionActualizada: null,
+    inscripcionGenerada: null,
+    cuposConfirmados: 0,
+    cuposEnEspera: 0,
+    desglosePrecioConfirmados: null,
+    desglosePrecioTotalEstimado: null,
+    resumenCapacidad: calcularResumenCapacidadSesion(sesion, ahora),
+    motivoRechazo,
+    detalle,
+  };
+}
+
+function determinarEstadoInscripcion(
+  confirmados: number,
+  enEspera: number
+): EstadoInscripcionGrupal {
+  if (confirmados <= 0 && enEspera <= 0) {
+    return "CANCELADA";
+  }
+  if (confirmados > 0 && enEspera > 0) {
+    return "PARCIAL_CON_ESPERA";
+  }
+  if (confirmados > 0) {
+    return "CONFIRMADA";
+  }
+  return "EN_ESPERA";
+}
+
+function actualizarEstadoSesionSegunCupos(
+  sesion: SesionGrupal,
+  ahora: Date
+): EstadoSesionGrupal {
+  if (
+    sesion.estado === "CANCELADA" ||
+    sesion.estado === "FINALIZADA" ||
+    sesion.estado === "CERRADA"
+  ) {
+    return sesion.estado;
+  }
+  const estadoTiempo = obtenerEstadoEfectivoSesion(
+    { ...sesion, estado: "PROGRAMADA" },
+    ahora
+  );
+  if (estadoTiempo === "FINALIZADA" || estadoTiempo === "CERRADA") {
+    return estadoTiempo;
+  }
+  return calcularCuposDisponibles(sesion) === 0 ? "LLENA" : "PROGRAMADA";
+}
+
+/**
+ * Reserva uno o múltiples cupos dentro de una sesión grupal, aplicando políticas de
+ * lista de espera completa o parcial y calculando precios exactos en centavos.
+ */
+export function reservarCuposSesionGrupal(
+  solicitud: SolicitudReservaCupoGrupal
+): ResultadoReservaCupoGrupal {
+  const { sesion, ahora } = solicitud;
+  if (!esFechaDateValida(ahora)) {
+    throw new Error("La fecha de referencia 'ahora' debe ser válida.");
+  }
+
+  const validacionSesion = validarSesionGrupal(sesion);
+  if (!validacionSesion.valido) {
+    return {
+      exito: false,
+      sesionActualizada: null,
+      inscripcionGenerada: null,
+      cuposConfirmados: 0,
+      cuposEnEspera: 0,
+      desglosePrecioConfirmados: null,
+      desglosePrecioTotalEstimado: null,
+      resumenCapacidad: {
+        sesionId: sesion.id ?? "",
+        capacidadMaxima: Math.max(0, sesion.capacidadMaxima || 0),
+        cuposConfirmados: 0,
+        cuposDisponibles: 0,
+        cuposEnListaEspera: 0,
+        capacidadRestanteListaEspera: null,
+        porcentajeOcupacion: 0,
+        estadoEfectivo: sesion.estado ?? "CERRADA",
+      },
+      motivoRechazo: "SESION_INVALIDA",
+      detalle: validacionSesion.errores.join(" "),
+    };
+  }
+
+  if (
+    solicitud.negocioId !== undefined &&
+    solicitud.negocioId.trim() !== sesion.negocioId.trim()
+  ) {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "NEGOCIO_NO_COINCIDE",
+      "La sesión grupal no pertenece al negocio indicado."
+    );
+  }
+
+  if (
+    !solicitud.clienteNombre ||
+    solicitud.clienteNombre.trim().length < 2 ||
+    !solicitud.clienteEmail ||
+    !REGEX_EMAIL_GRUPAL.test(solicitud.clienteEmail.trim()) ||
+    !Number.isInteger(solicitud.cuposSolicitados) ||
+    solicitud.cuposSolicitados <= 0
+  ) {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "DATOS_INSCRIPCION_INVALIDOS",
+      "Los datos de inscripción (nombre, correo válido y cupos enteros > 0) son obligatorios."
+    );
+  }
+
+  const estadoEfectivo = obtenerEstadoEfectivoSesion(sesion, ahora);
+  if (estadoEfectivo === "CANCELADA") {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "SESION_CANCELADA",
+      `La sesión "${sesion.titulo}" fue cancelada.`
+    );
+  }
+  if (estadoEfectivo === "FINALIZADA") {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "SESION_FINALIZADA",
+      `La sesión "${sesion.titulo}" ya inició o finalizó.`
+    );
+  }
+  if (estadoEfectivo === "CERRADA") {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "INSCRIPCIONES_CERRADAS",
+      `El periodo de inscripciones para "${sesion.titulo}" se encuentra cerrado.`
+    );
+  }
+
+  if (solicitud.cuposSolicitados > sesion.capacidadMaxima) {
+    return construirRechazoReserva(
+      sesion,
+      ahora,
+      "CAPACIDAD_MAXIMA_EXCEDIDA",
+      `Los ${solicitud.cuposSolicitados} cupos solicitados superan el aforo máximo (${sesion.capacidadMaxima}) de la sesión.`
+    );
+  }
+
+  const emailNormalizado = solicitud.clienteEmail.trim().toLowerCase();
+  if (!solicitud.permitirMultiplesInscripcionesPorEmail) {
+    const yaInscrito = sesion.inscripciones.some(
+      (i) =>
+        i.estado !== "CANCELADA" &&
+        i.clienteEmail.trim().toLowerCase() === emailNormalizado
+    );
+    if (yaInscrito) {
+      return construirRechazoReserva(
+        sesion,
+        ahora,
+        "INSCRIPCION_DUPLICADA",
+        `El correo "${solicitud.clienteEmail.trim()}" ya cuenta con una inscripción o lista de espera activa en esta sesión.`
+      );
+    }
+  }
+
+  const cuposDisponibles = calcularCuposDisponibles(sesion);
+  const permiteEspera = sesion.permiteListaEspera ?? true;
+  const estrategiaDefault: EstrategiaCupoInsuficiente = permiteEspera
+    ? "PARCIAL_CON_ESPERA"
+    : "RECHAZAR";
+  const estrategia = solicitud.estrategiaCupoInsuficiente ?? estrategiaDefault;
+
+  let cuposConfirmados = 0;
+  let cuposEnEspera = 0;
+  let requiereCuposCompletos = false;
+
+  if (cuposDisponibles >= solicitud.cuposSolicitados) {
+    cuposConfirmados = solicitud.cuposSolicitados;
+  } else {
+    if (!permiteEspera || estrategia === "RECHAZAR") {
+      return construirRechazoReserva(
+        sesion,
+        ahora,
+        "CUPO_INSUFICIENTE",
+        `Solo quedan ${cuposDisponibles} cupo(s) disponibles y se solicitaron ${solicitud.cuposSolicitados}.`
+      );
+    }
+
+    if (estrategia === "ESPERA_COMPLETA" || cuposDisponibles === 0) {
+      cuposConfirmados = 0;
+      cuposEnEspera = solicitud.cuposSolicitados;
+      requiereCuposCompletos = estrategia === "ESPERA_COMPLETA";
+    } else {
+      cuposConfirmados = cuposDisponibles;
+      cuposEnEspera = solicitud.cuposSolicitados - cuposDisponibles;
+      requiereCuposCompletos = false;
+    }
+
+    if (sesion.capacidadMaxListaEspera !== undefined) {
+      const enEsperaActual = calcularCuposEnEspera(sesion);
+      if (enEsperaActual + cuposEnEspera > sesion.capacidadMaxListaEspera) {
+        const restantesEspera = Math.max(
+          0,
+          sesion.capacidadMaxListaEspera - enEsperaActual
+        );
+        return construirRechazoReserva(
+          sesion,
+          ahora,
+          "LISTA_ESPERA_LLENA",
+          `La lista de espera solo admite ${restantesEspera} plaza(s) adicionales y se requieren ${cuposEnEspera}.`
+        );
+      }
+    }
+  }
+
+  const desglosePrecioConfirmados = calcularPrecioInscripcionGrupal({
+    sesion,
+    cupos: cuposConfirmados,
+    ahora,
+  });
+
+  const desglosePrecioTotalEstimado = calcularPrecioInscripcionGrupal({
+    sesion,
+    cupos: solicitud.cuposSolicitados,
+    ahora,
+  });
+
+  const estadoInscripcion = determinarEstadoInscripcion(
+    cuposConfirmados,
+    cuposEnEspera
+  );
+
+  const nuevaInscripcion: InscripcionGrupal = {
+    id:
+      solicitud.inscripcionId?.trim() ||
+      `insc-${sesion.id}-${sesion.inscripciones.length + 1}`,
+    sesionId: sesion.id,
+    negocioId: sesion.negocioId,
+    clienteNombre: solicitud.clienteNombre.trim(),
+    clienteEmail: solicitud.clienteEmail.trim(),
+    clienteTelefono: solicitud.clienteTelefono?.trim(),
+    cuposSolicitados: solicitud.cuposSolicitados,
+    cuposConfirmados,
+    cuposEnEspera,
+    requiereCuposCompletos,
+    estado: estadoInscripcion,
+    creadaEn: new Date(ahora.getTime()),
+    prioridadManual: solicitud.prioridadManual,
+    desglosePrecioConfirmados,
+    desglosePrecioTotalEstimado,
+  };
+
+  const sesionConInscripcion: SesionGrupal = {
+    ...sesion,
+    inscripciones: [...sesion.inscripciones, nuevaInscripcion],
+  };
+
+  const sesionActualizada: SesionGrupal = {
+    ...sesionConInscripcion,
+    estado: actualizarEstadoSesionSegunCupos(sesionConInscripcion, ahora),
+  };
+
+  return {
+    exito: true,
+    sesionActualizada,
+    inscripcionGenerada: nuevaInscripcion,
+    cuposConfirmados,
+    cuposEnEspera,
+    desglosePrecioConfirmados,
+    desglosePrecioTotalEstimado,
+    resumenCapacidad: calcularResumenCapacidadSesion(sesionActualizada, ahora),
+  };
+}
+
+/**
+ * Libera total o parcialmente los cupos de una inscripción existente y promueve
+ * automáticamente entradas en lista de espera según prioridad y orden FIFO.
+ */
+export function cancelarInscripcionGrupal(
+  solicitud: SolicitudCancelacionGrupal
+): ResultadoCancelacionGrupal {
+  const { sesion, inscripcionId, ahora } = solicitud;
+  if (!esFechaDateValida(ahora)) {
+    throw new Error("La fecha de referencia 'ahora' debe ser válida.");
+  }
+
+  const validacion = validarSesionGrupal(sesion);
+  if (!validacion.valido) {
+    return {
+      exito: false,
+      sesionActualizada: null,
+      inscripcionActualizada: null,
+      cuposConfirmadosLiberados: 0,
+      cuposEsperaCancelados: 0,
+      cuposPromovidosDesdeEspera: 0,
+      promocionesRealizadas: [],
+      resumenCapacidad: {
+        sesionId: sesion.id ?? "",
+        capacidadMaxima: Math.max(0, sesion.capacidadMaxima || 0),
+        cuposConfirmados: 0,
+        cuposDisponibles: 0,
+        cuposEnListaEspera: 0,
+        capacidadRestanteListaEspera: null,
+        porcentajeOcupacion: 0,
+        estadoEfectivo: sesion.estado ?? "CERRADA",
+      },
+      motivoRechazo: "SESION_INVALIDA",
+      detalle: validacion.errores.join(" "),
+    };
+  }
+
+  const indice = sesion.inscripciones.findIndex(
+    (i) => i.id === inscripcionId.trim()
+  );
+  if (indice === -1) {
+    return {
+      exito: false,
+      sesionActualizada: null,
+      inscripcionActualizada: null,
+      cuposConfirmadosLiberados: 0,
+      cuposEsperaCancelados: 0,
+      cuposPromovidosDesdeEspera: 0,
+      promocionesRealizadas: [],
+      resumenCapacidad: calcularResumenCapacidadSesion(sesion, ahora),
+      motivoRechazo: "INSCRIPCION_NO_ENCONTRADA",
+      detalle: `No existe la inscripción "${inscripcionId}" en la sesión "${sesion.id}".`,
+    };
+  }
+
+  const objetivo = sesion.inscripciones[indice]!;
+  if (objetivo.estado === "CANCELADA") {
+    return {
+      exito: false,
+      sesionActualizada: null,
+      inscripcionActualizada: null,
+      cuposConfirmadosLiberados: 0,
+      cuposEsperaCancelados: 0,
+      cuposPromovidosDesdeEspera: 0,
+      promocionesRealizadas: [],
+      resumenCapacidad: calcularResumenCapacidadSesion(sesion, ahora),
+      motivoRechazo: "INSCRIPCION_YA_CANCELADA",
+      detalle: `La inscripción "${inscripcionId}" ya se encontraba cancelada.`,
+    };
+  }
+
+  const totalActivo = objetivo.cuposConfirmados + objetivo.cuposEnEspera;
+  const maxCancelable = solicitud.soloCancelarEnEspera
+    ? objetivo.cuposEnEspera
+    : totalActivo;
+  const cuposACancelar = solicitud.cuposACancelar ?? maxCancelable;
+
+  if (
+    !Number.isInteger(cuposACancelar) ||
+    cuposACancelar <= 0 ||
+    cuposACancelar > maxCancelable
+  ) {
+    return {
+      exito: false,
+      sesionActualizada: null,
+      inscripcionActualizada: null,
+      cuposConfirmadosLiberados: 0,
+      cuposEsperaCancelados: 0,
+      cuposPromovidosDesdeEspera: 0,
+      promocionesRealizadas: [],
+      resumenCapacidad: calcularResumenCapacidadSesion(sesion, ahora),
+      motivoRechazo: "CANTIDAD_CANCELACION_INVALIDA",
+      detalle: `La cantidad a cancelar (${cuposACancelar}) debe ser un entero entre 1 y ${maxCancelable}.`,
+    };
+  }
+
+  // Cancelar primero plazas en lista de espera y luego cupos confirmados
+  const esperaCancelada = Math.min(objetivo.cuposEnEspera, cuposACancelar);
+  const confirmadosLiberados = cuposACancelar - esperaCancelada;
+
+  const nuevosConfirmadosObj = objetivo.cuposConfirmados - confirmadosLiberados;
+  const nuevosEsperaObj = objetivo.cuposEnEspera - esperaCancelada;
+  const nuevoEstadoObj = determinarEstadoInscripcion(
+    nuevosConfirmadosObj,
+    nuevosEsperaObj
+  );
+
+  const inscripcionActualizadaObj: InscripcionGrupal = {
+    ...objetivo,
+    cuposConfirmados: nuevosConfirmadosObj,
+    cuposEnEspera: nuevosEsperaObj,
+    cuposSolicitados: nuevosConfirmadosObj + nuevosEsperaObj,
+    estado: nuevoEstadoObj,
+    canceladaEn:
+      nuevoEstadoObj === "CANCELADA"
+        ? new Date(ahora.getTime())
+        : objetivo.canceladaEn,
+    desglosePrecioConfirmados: calcularPrecioInscripcionGrupal({
+      sesion,
+      cupos: nuevosConfirmadosObj,
+      ahora,
+    }),
+  };
+
+  const inscripcionesMutables: InscripcionGrupal[] = sesion.inscripciones.map(
+    (item, idx) => (idx === indice ? inscripcionActualizadaObj : item)
+  );
+
+  const promocionesRealizadas: PromocionListaEsperaGrupal[] = [];
+  let cuposPromovidosDesdeEspera = 0;
+
+  const debePromover = solicitud.promoverListaEspera ?? true;
+  const estadoBase = obtenerEstadoEfectivoSesion(
+    { ...sesion, inscripciones: inscripcionesMutables },
+    ahora
+  );
+  const sesionAceptaPromocion =
+    estadoBase === "PROGRAMADA" || estadoBase === "LLENA";
+
+  if (debePromover && sesionAceptaPromocion && confirmadosLiberados > 0) {
+    let cuposLibres = calcularCuposDisponibles({
+      ...sesion,
+      inscripciones: inscripcionesMutables,
+    });
+
+    const indicesCandidatos = inscripcionesMutables
+      .map((insc, idx) => ({ insc, idx }))
+      .filter(
+        ({ insc }) =>
+          insc.estado !== "CANCELADA" &&
+          insc.cuposEnEspera > 0 &&
+          insc.id !== objetivo.id
+      )
+      .sort((a, b) => {
+        const prioDiff =
+          (b.insc.prioridadManual ?? 0) - (a.insc.prioridadManual ?? 0);
+        if (prioDiff !== 0) return prioDiff;
+        const tiempoDiff =
+          a.insc.creadaEn.getTime() - b.insc.creadaEn.getTime();
+        if (tiempoDiff !== 0) return tiempoDiff;
+        return a.insc.id.localeCompare(b.insc.id);
+      });
+
+    for (const { idx } of indicesCandidatos) {
+      if (cuposLibres <= 0) break;
+
+      const candidato = inscripcionesMutables[idx]!;
+      if (
+        candidato.requiereCuposCompletos &&
+        cuposLibres < candidato.cuposEnEspera
+      ) {
+        continue;
+      }
+
+      const promovidos = Math.min(cuposLibres, candidato.cuposEnEspera);
+      if (promovidos <= 0) continue;
+
+      const confirmadosPost = candidato.cuposConfirmados + promovidos;
+      const esperaPost = candidato.cuposEnEspera - promovidos;
+      const estadoNuevo = determinarEstadoInscripcion(
+        confirmadosPost,
+        esperaPost
+      );
+      const desglosePrecioActualizado = calcularPrecioInscripcionGrupal({
+        sesion,
+        cupos: confirmadosPost,
+        ahora,
+      });
+
+      inscripcionesMutables[idx] = {
+        ...candidato,
+        cuposConfirmados: confirmadosPost,
+        cuposEnEspera: esperaPost,
+        estado: estadoNuevo,
+        desglosePrecioConfirmados: desglosePrecioActualizado,
+      };
+
+      promocionesRealizadas.push({
+        inscripcionId: candidato.id,
+        clienteEmail: candidato.clienteEmail,
+        cuposPromovidos: promovidos,
+        estadoAnterior: candidato.estado,
+        estadoNuevo,
+        desglosePrecioActualizado,
+      });
+
+      cuposLibres -= promovidos;
+      cuposPromovidosDesdeEspera += promovidos;
+    }
+  }
+
+  const sesionConCambios: SesionGrupal = {
+    ...sesion,
+    inscripciones: inscripcionesMutables,
+  };
+
+  const sesionActualizada: SesionGrupal = {
+    ...sesionConCambios,
+    estado: actualizarEstadoSesionSegunCupos(sesionConCambios, ahora),
+  };
+
+  return {
+    exito: true,
+    sesionActualizada,
+    inscripcionActualizada: inscripcionActualizadaObj,
+    cuposConfirmadosLiberados: confirmadosLiberados,
+    cuposEsperaCancelados: esperaCancelada,
+    cuposPromovidosDesdeEspera,
+    promocionesRealizadas,
+    resumenCapacidad: calcularResumenCapacidadSesion(sesionActualizada, ahora),
+  };
+}
+
+export class MotorSesionesGrupales {
+  public static validarSesion(sesion: SesionGrupal): ResultadoValidacionSesion {
+    return validarSesionGrupal(sesion);
+  }
+
+  public static obtenerResumenCapacidad(
+    sesion: SesionGrupal,
+    ahora: Date
+  ): ResumenCapacidadSesionGrupal {
+    return calcularResumenCapacidadSesion(sesion, ahora);
+  }
+
+  public static cotizarInscripcion(
+    solicitud: SolicitudCotizacionGrupal
+  ): DesglosePrecioGrupal {
+    return calcularPrecioInscripcionGrupal(solicitud);
+  }
+
+  public static reservarCupos(
+    solicitud: SolicitudReservaCupoGrupal
+  ): ResultadoReservaCupoGrupal {
+    return reservarCuposSesionGrupal(solicitud);
+  }
+
+  public static cancelarInscripcion(
+    solicitud: SolicitudCancelacionGrupal
+  ): ResultadoCancelacionGrupal {
+    return cancelarInscripcionGrupal(solicitud);
+  }
+}
