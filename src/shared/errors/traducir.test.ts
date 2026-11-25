@@ -85,12 +85,16 @@ describe("Traducción de Errores de Base de Datos a Failure", () => {
     const red = crearFailure("SIN_CONEXION", "Sin red");
     const bloqueada = crearFailure("FECHA_BLOQUEADA", "Feriado oficial");
     const politica = crearFailure("FUERA_VENTANA_POLITICA", "Menos de 24h");
+    const cupoGrupal = crearFailure("CUPO_GRUPAL_INSUFICIENTE", "Sin cupos suficientes");
+    const sesionCerrada = crearFailure("SESION_GRUPAL_CERRADA", "Sesión cerrada");
 
     expect(esFailureTransitorio(red)).toBe(true);
     expect(esFailureDeReglaNegocio(red)).toBe(false);
 
     expect(esFailureDeReglaNegocio(bloqueada)).toBe(true);
     expect(esFailureDeReglaNegocio(politica)).toBe(true);
+    expect(esFailureDeReglaNegocio(cupoGrupal)).toBe(true);
+    expect(esFailureDeReglaNegocio(sesionCerrada)).toBe(true);
     expect(esFailureTransitorio(bloqueada)).toBe(false);
   });
 });
