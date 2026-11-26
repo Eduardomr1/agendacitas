@@ -19,11 +19,12 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor de Paquetes de Sesiones Prepagadas y Billetera de Créditos (`paquetesSesiones.ts`):** Modela bonos multi-sesión y membresías (`ACTIVO`, `AGOTADO`, `EXPIRADO`, `PAUSADO`) con evaluación de elegibilidad, selección automática FEFO/FIFO por vencimiento más próximo y compra más antigua, prevención estricta de sobre-canjes o saldos negativos, cálculo de reembolso prorrateado en centavos enteros y auditoría/conciliación de libro de movimientos orquestado por `CanjearSesionPaqueteUseCase`.
 - **Motor de Contención de Recursos Físicos Compartidos (`recursosFisicos.ts`):** Previene dobles reservas sobre cabinas, salas de masaje, equipos láser y sillas compartidas entre citas concurrentes aun cuando existan múltiples especialistas libres; reutiliza matemática de intervalos y buffers de limpieza asimétricos de `motorDisponibilidad.ts`, asigna el recurso compatible de menor carga (`MotorRecursosFisicos.asignarRecursoOptimo`) y emite diagnósticos semánticos (`SIN_RECURSO_FISICO_DISPONIBLE`) orquestado por `AsignarRecursoFisicoUseCase`.
 - **Optimizador de Huecos Muertos y Compactación de Agenda (`optimizadorHuecosAgenda.ts`):** Analiza la jornada diaria de cada especialista sobre las primitivas de `motorDisponibilidad.ts` para detectar huecos huérfanos (< duración mínima de servicio), calcular el índice de fragmentación y puntuar horarios candidatos (`evaluarCompactacionSlot`, `recomendarHorariosOptimos`) priorizando el cierre exacto de huecos y la utilización contigua.
+- **Motor de Sesiones Grupales, Talleres y Aforo Multi-Cupo (`sesionesGrupales.ts`):** Modela clases y talleres con capacidad compartida (`SesionGrupal`) e inscripciones multi-plaza (`InscripcionGrupal`) con tres estrategias ante cupo insuficiente (`RECHAZAR`, `ESPERA_COMPLETA` para grupos atómicos y `PARCIAL_CON_ESPERA`), tope de lista de espera, deduplicación por email y liberación de cupos por cancelación total/parcial con promoción automática por prioridad y FIFO. Tarifica por asiento en centavos enteros (descuentos porcentuales en puntos base y reparto de residuo sin deriva IEEE-754) con early-bird y tramos de descuento grupal apilables o excluyentes, orquestado por `ReservarCupoGrupalUseCase` con diagnósticos `CUPO_GRUPAL_INSUFICIENTE` y `SESION_GRUPAL_CERRADA`.
 - **Panel Administrativo del Negocio:**
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
   - **Agenda en Tiempo Real:** Monitor de citas con filtros de estado (`confirmada`, `completada`, `cancelada`) y acciones directas.
-- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `SIN_RECURSO_FISICO_DISPONIBLE`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
+- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `SIN_RECURSO_FISICO_DISPONIBLE`, `CUPO_GRUPAL_INSUFICIENTE`, `SESION_GRUPAL_CERRADA`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
 - **Design System Propio:** Componentes accesibles construidos desde cero (`ACButton`, `ACInput`, `ACCard`) respetando lineamientos de accesibilidad web (tamaños táctiles mínimos de 44px, estados de carga y feedback visual).
 
 ---
@@ -133,6 +134,39 @@ npm test
 
 # Ejecutar pruebas en modo observador
 npx vitest
+```
+
+### Ejemplo: Compactación de Agenda y Reserva Grupal
+
+```ts
+import {
+  recomendarHorariosOptimos,
+  ReservarCupoGrupalUseCase,
+} from "@/features/reservas";
+
+// 1. Sugerir el horario que cierra huecos sin dejar tiempos muertos
+const { mejorHorario, slotsSinFragmentacion } = recomendarHorariosOptimos({
+  horarioAtencion: { abre: "09:00", cierra: "15:00", activo: true },
+  duracionServicioMin: 45,
+  duracionMinimaServicioMin: 30,
+  pasoMin: 15,
+  citasExistentes: [
+    { id: "c1", inicio: "09:00", fin: "10:00" },
+    { id: "c2", inicio: "10:45", fin: "12:00" },
+  ],
+});
+// mejorHorario?.horaInicio === "10:00" (encaje exacto en el hueco de 45 min)
+
+// 2. Reservar 3 plazas en un taller con lista de espera parcial
+const resultado = new ReservarCupoGrupalUseCase().execute({
+  negocioId: "neg-wellness",
+  sesion, // SesionGrupal con capacidadMaxima, precioPorCupoCentavos y reglas de descuento
+  clienteNombre: "Mateo León",
+  clienteEmail: "mateo@ejemplo.com",
+  cuposSolicitados: 3,
+  estrategiaCupoInsuficiente: "PARCIAL_CON_ESPERA",
+});
+// resultado.failure?.tipo === "CUPO_GRUPAL_INSUFICIENTE" si no hay cupos ni espera disponible
 ```
 
 ---
