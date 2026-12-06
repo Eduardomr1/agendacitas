@@ -10,6 +10,7 @@ export * from "./domain/paquetesSesiones";
 export * from "./domain/recursosFisicos";
 export * from "./domain/optimizadorHuecosAgenda";
 export * from "./domain/sesionesGrupales";
+export * from "./domain/politicasReprogramacion";
 export * from "./domain/usecases/AsignarEspecialistaOptimoUseCase";
 export * from "./domain/usecases/CotizarReservaUseCase";
 export * from "./domain/usecases/PlanificarRecordatoriosCitaUseCase";
