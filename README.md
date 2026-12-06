@@ -12,6 +12,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor Matemático Anti-Colisión:** Algoritmo que cruza horarios laborales, duración del servicio y citas existentes para garantizar que no existan traslapes ni reservas fuera de horario.
 - **Motor Inteligente de Listas de Espera (`listaEspera.ts`):** Emparejamiento determinístico ante huecos liberados por cancelación. Clasifica candidatos según compatibilidad de franja horaria, antigüedad FIFO y prioridad operativa, soportando auto-reasignación directa o notificación escalonada.
 - **Políticas de Cancelación & Reprogramación sin Auto-Bloqueo (`politicasCancelacion.ts`):** Reglas puras de penalización en centavos y límites de cambios. Al reprogramar en horarios contiguos o con traslape parcial, excluye automáticamente el propio ID de la cita original para evitar auto-colisión.
+- **Motor de Políticas de Reprogramación, Ventanas de Gracia y Continuidad (`politicasReprogramacion.ts`):** Evalúa ventanas de gracia post-reserva sin consumo de cupo, tramos escalonados por anticipación (`tramosVentanaGracia`), límites de cambios por cita, cortes horarios y horizonte máximo, cálculo de diferencias tarifarias y comisiones en centavos enteros mediante puntos base (sin deriva flotante), conciliación exacta de anticipos/reembolsos, exclusión de auto-colisión con zona horaria explícita y bonificaciones/validaciones de continuidad de especialista con contratos `Result/Failure`.
 - **Series de Citas Recurrentes con Rollback Transaccional (`citasRecurrentes.ts`):** Planificación atómica de citas semanales, quincenales y mensuales. Detecta anticipadamente colisiones contra feriados o citas previas, garantizando integridad transaccional (todo o nada) o estrategias de salto de colisiones.
 - **Asignación Inteligente de Especialistas y Recursos (`asignacionEspecialistas.ts`):** Motor de distribución balanceada entre múltiples miembros del equipo validando certificaciones por servicio, jornadas laborales y cupos diarios con cuatro estrategias (`PREFERENCIA_CLIENTE`, `ROUND_ROBIN`, `MENOR_CARGA` y `MAXIMA_EFICIENCIA`).
 - **Motor de Tarifas Dinámicas, Cupones y Cotización Multi-Servicio (`tarificadorReservas.ts`):** Cálculo exacto en centavos enteros para combos de servicios, reglas horarias valle/pico y recargos de urgencia con control de apilamiento, evaluación de cupones promocionales con vigencia/topes y política de anticipo adaptativa ante historial de inasistencias (`no-show`) sin pérdida de centavos.
@@ -167,6 +168,31 @@ const resultado = new ReservarCupoGrupalUseCase().execute({
   estrategiaCupoInsuficiente: "PARCIAL_CON_ESPERA",
 });
 // resultado.failure?.tipo === "CUPO_GRUPAL_INSUFICIENTE" si no hay cupos ni espera disponible
+```
+
+### Ejemplo: Reprogramación con Ventana de Gracia y Continuidad de Especialista
+
+```ts
+import { MotorPoliticasReprogramacion } from "@/features/reservas";
+
+const evaluacion = MotorPoliticasReprogramacion.evaluarResult({
+  cita: {
+    id: "cita-101",
+    inicio: new Date("2026-12-10T16:00:00Z"),
+    fin: new Date("2026-12-10T17:00:00Z"),
+    estado: "confirmada",
+    precioCentavos: 50_000,
+    anticipoPagadoCentavos: 10_000,
+    reprogramacionesRealizadas: 0,
+    creadaEn: new Date("2026-12-06T10:00:00Z"),
+    especialistaId: "esp-ana",
+    servicioId: "srv-corte",
+  },
+  ahora: new Date("2026-12-10T10:00:00Z"),
+  nuevoInicio: new Date("2026-12-11T16:00:00Z"),
+  nuevoFin: new Date("2026-12-11T17:00:00Z"),
+});
+// evaluacion.ok === true -> comisionNetaCentavos: 6250 (25% tramo 4h-12h con 50% descuento por continuidad)
 ```
 
 ---
