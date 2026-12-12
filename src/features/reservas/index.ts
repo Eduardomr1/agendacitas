@@ -17,6 +17,7 @@ export * from "./domain/usecases/PlanificarRecordatoriosCitaUseCase";
 export * from "./domain/usecases/CanjearSesionPaqueteUseCase";
 export * from "./domain/usecases/AsignarRecursoFisicoUseCase";
 export * from "./domain/usecases/ReservarCupoGrupalUseCase";
+export * from "./domain/usecases/ReprogramarCitaUseCase";
 export * from "./presentation/ReservasView";
 export * from "./presentation/components/BookingStepperNav";
 export * from "./presentation/components/PasoServicios";
