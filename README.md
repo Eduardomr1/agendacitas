@@ -13,6 +13,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor Inteligente de Listas de Espera (`listaEspera.ts`):** Emparejamiento determinístico ante huecos liberados por cancelación. Clasifica candidatos según compatibilidad de franja horaria, antigüedad FIFO y prioridad operativa, soportando auto-reasignación directa o notificación escalonada.
 - **Políticas de Cancelación & Reprogramación sin Auto-Bloqueo (`politicasCancelacion.ts`):** Reglas puras de penalización en centavos y límites de cambios. Al reprogramar en horarios contiguos o con traslape parcial, excluye automáticamente el propio ID de la cita original para evitar auto-colisión.
 - **Motor de Políticas de Reprogramación, Ventanas de Gracia y Continuidad (`politicasReprogramacion.ts`):** Evalúa ventanas de gracia post-reserva sin consumo de cupo, tramos escalonados por anticipación (`tramosVentanaGracia`), límites de cambios por cita, cortes horarios y horizonte máximo, cálculo de diferencias tarifarias y comisiones en centavos enteros mediante puntos base (sin deriva flotante), conciliación exacta de anticipos/reembolsos, exclusión de auto-colisión con zona horaria explícita y bonificaciones/validaciones de continuidad de especialista con contratos `Result/Failure`.
+- **Caso de Uso de Reprogramación Asistida (`ReprogramarCitaUseCase`):** Orquesta la consulta autorizada de citas (`IReprogramacionCitaPort`), resolución de catálogo activo y disponibilidad (`IReservasRepository`), validación de buffers asimétricos y descansos (`motorDisponibilidad.ts`) sin auto-colisión, previsualización sin efectos secundarios (`previsualizar`), reasignación automática opcional de especialista ante conflicto, conciliación exacta en centavos enteros y respuestas semánticas `Failure`.
 - **Series de Citas Recurrentes con Rollback Transaccional (`citasRecurrentes.ts`):** Planificación atómica de citas semanales, quincenales y mensuales. Detecta anticipadamente colisiones contra feriados o citas previas, garantizando integridad transaccional (todo o nada) o estrategias de salto de colisiones.
 - **Asignación Inteligente de Especialistas y Recursos (`asignacionEspecialistas.ts`):** Motor de distribución balanceada entre múltiples miembros del equipo validando certificaciones por servicio, jornadas laborales y cupos diarios con cuatro estrategias (`PREFERENCIA_CLIENTE`, `ROUND_ROBIN`, `MENOR_CARGA` y `MAXIMA_EFICIENCIA`).
 - **Motor de Tarifas Dinámicas, Cupones y Cotización Multi-Servicio (`tarificadorReservas.ts`):** Cálculo exacto en centavos enteros para combos de servicios, reglas horarias valle/pico y recargos de urgencia con control de apilamiento, evaluación de cupones promocionales con vigencia/topes y política de anticipo adaptativa ante historial de inasistencias (`no-show`) sin pérdida de centavos.
@@ -25,7 +26,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
   - **Agenda en Tiempo Real:** Monitor de citas con filtros de estado (`confirmada`, `completada`, `cancelada`) y acciones directas.
-- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `SIN_RECURSO_FISICO_DISPONIBLE`, `CUPO_GRUPAL_INSUFICIENTE`, `SESION_GRUPAL_CERRADA`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
+- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `FUERA_VENTANA_POLITICA`, `LIMITE_REPROGRAMACIONES`, `FECHA_BLOQUEADA`, `FUERA_DE_HORARIO_LABORAL`, `SIN_RECURSO_FISICO_DISPONIBLE`, `CUPO_GRUPAL_INSUFICIENTE`, `SESION_GRUPAL_CERRADA`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
 - **Design System Propio:** Componentes accesibles construidos desde cero (`ACButton`, `ACInput`, `ACCard`) respetando lineamientos de accesibilidad web (tamaños táctiles mínimos de 44px, estados de carga y feedback visual).
 
 ---
@@ -60,10 +61,10 @@ flowchart TB
     subgraph Domain_Layer["Capa de Dominio (Domain Layer - Pure Business Core)"]
         direction TB
         Entities["Entidades de Negocio Puras<br/>(Servicio, Cita, HorarioLaboral)"]
-        UseCases["Casos de Uso (Interactors)<br/>• CrearCitaUseCase<br/>• ActualizarServicioUseCase<br/>• CambiarEstadoServicioUseCase<br/>• EliminarServicioUseCase"]
+        UseCases["Casos de Uso (Interactors)<br/>• CrearCitaUseCase<br/>• ReprogramarCitaUseCase<br/>• ActualizarServicioUseCase<br/>• CambiarEstadoServicioUseCase<br/>• EliminarServicioUseCase"]
         MathEngine["Motor Matemático Anti-Colisión<br/>(disponibilidad.ts - Intervalos continuos)"]
-        RepoInterfaces["Interfaces de Repositorio (Puertos)<br/>(ReservasRepository, ServiciosRepository)"]
-        Failures["Tipos de Fallo Semánticos (Failure)<br/>HORARIO_OCUPADO | SIN_CONEXION | DATOS_INVALIDOS"]
+        RepoInterfaces["Interfaces de Repositorio (Puertos)<br/>(IReservasRepository, IReprogramacionCitaPort)"]
+        Failures["Tipos de Fallo Semánticos (Failure)<br/>HORARIO_OCUPADO | LIMITE_REPROGRAMACIONES | FUERA_VENTANA_POLITICA"]
     end
 
     subgraph Data_Layer["Capa de Datos e Infraestructura (Data & Infrastructure Layer)"]
@@ -104,7 +105,7 @@ src/
 │   └── page.tsx                      # Landing page principal
 ├── features/
 │   ├── reservas/                     # Flujo público de cliente
-│   │   ├── domain/                   # Entidades puras y UseCases (CrearCitaUseCase)
+│   │   ├── domain/                   # Entidades puras y UseCases (CrearCitaUseCase, ReprogramarCitaUseCase)
 │   │   ├── data/                     # Implementación Drizzle (ReservasRepositoryImpl)
 │   │   ├── presentation/             # Vista interactiva (ReservasView)
 │   │   └── index.ts / server.ts      # Barrels desacoplados (cliente vs servidor)
@@ -170,10 +171,21 @@ const resultado = new ReservarCupoGrupalUseCase().execute({
 // resultado.failure?.tipo === "CUPO_GRUPAL_INSUFICIENTE" si no hay cupos ni espera disponible
 ```
 
-### Ejemplo: Reprogramación con Ventana de Gracia y Continuidad de Especialista
+### Ejemplo: Reprogramación Asistida con Ventana de Gracia y Continuidad (`ReprogramarCitaUseCase`)
+
+El caso de uso [`ReprogramarCitaUseCase`](src/features/reservas/domain/usecases/ReprogramarCitaUseCase.ts) coordina el flujo completo de reprogramación desacoplando puertos de persistencia (`IReprogramacionCitaPort` + `IReservasRepository` opcional) del núcleo puro de dominio:
+
+1. **Validación previa y carga autorizada:** Verifica identificadores, fechas válidas e invariantes de política (`validarPoliticaReprogramacion`) antes de consultar `obtenerCitaPorId` y validar pertenencia al negocio (`NO_AUTORIZADO` / `RECURSO_NO_ENCONTRADO`).
+2. **Resolución de servicio, duración y tarifa:** Si cambia `nuevoServicioId` o se omite `nuevoFin`, consulta `IReservasRepository.obtenerServiciosActivos` para derivar duración (`duracionMin`) y precio en centavos enteros sin deriva.
+3. **Anti-colisión sin auto-bloqueo y disponibilidad extendida:** Combina `obtenerContextoAgenda` + `obtenerSlotsDisponibles` (evitando falsos bloqueos cuando el nuevo horario traslapa con el intervalo original de la misma cita) y `motorDisponibilidad.ts` (`evaluarDisponibilidadSlotEspecifico` para buffers asimétricos, descansos, bloqueos parciales, cupo diario y zona horaria).
+4. **Políticas, continuidad asistida y conciliación en centavos:** Ejecuta `politicasReprogramacion.ts` evaluando ventanas de gracia post-reserva (sin consumir cupo), tramos escalonados, límite máximo de cambios, descuento/tolerancia extra por continuidad de especialista (o reasignación automática opcional si se habilita `permitirReasignacionAutomaticaEspecialista`) y cálculo exacto de diferencia tarifaria, comisión neta, cargo inmediato, saldo en sucursal y crédito a favor.
+5. **Previsualización o persistencia segura:** Expone `previsualizar()` sin efectos secundarios y `execute()` persistiendo vía `guardarReprogramacion`, traduciendo excepciones SQL/red (`traducirErrorBaseDatos`) a `Failure` tipados.
 
 ```ts
-import { MotorPoliticasReprogramacion } from "@/features/reservas";
+import {
+  MotorPoliticasReprogramacion,
+  ReprogramarCitaUseCase,
+} from "@/features/reservas";
 
 const evaluacion = MotorPoliticasReprogramacion.evaluarResult({
   cita: {
@@ -193,6 +205,26 @@ const evaluacion = MotorPoliticasReprogramacion.evaluarResult({
   nuevoFin: new Date("2026-12-11T17:00:00Z"),
 });
 // evaluacion.ok === true -> comisionNetaCentavos: 6250 (25% tramo 4h-12h con 50% descuento por continuidad)
+
+// Orquestación de aplicación con repositorios, previsualización y persistencia:
+const reprogramarUseCase = new ReprogramarCitaUseCase(reprogramacionPort, reservasRepository);
+const simulacion = await reprogramarUseCase.previsualizar({
+  citaId: "cita-101",
+  negocioId: "neg-estudio",
+  nuevoInicio: new Date("2026-12-11T16:00:00Z"),
+  nuevoServicioId: "srv-color",
+  permitirReasignacionAutomaticaEspecialista: true,
+});
+if (simulacion.data?.elegible) {
+  const resultado = await reprogramarUseCase.execute({
+    citaId: "cita-101",
+    negocioId: "neg-estudio",
+    nuevoInicio: new Date("2026-12-11T16:00:00Z"),
+    nuevoServicioId: "srv-color",
+    permitirReasignacionAutomaticaEspecialista: true,
+  });
+  // resultado.data?.desgloseFinanciero.cargoInmediatoCentavos | resultado.failure?.tipo
+}
 ```
 
 ---
