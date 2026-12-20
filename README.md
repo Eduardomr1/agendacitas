@@ -22,6 +22,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor de Contención de Recursos Físicos Compartidos (`recursosFisicos.ts`):** Previene dobles reservas sobre cabinas, salas de masaje, equipos láser y sillas compartidas entre citas concurrentes aun cuando existan múltiples especialistas libres; reutiliza matemática de intervalos y buffers de limpieza asimétricos de `motorDisponibilidad.ts`, asigna el recurso compatible de menor carga (`MotorRecursosFisicos.asignarRecursoOptimo`) y emite diagnósticos semánticos (`SIN_RECURSO_FISICO_DISPONIBLE`) orquestado por `AsignarRecursoFisicoUseCase`.
 - **Optimizador de Huecos Muertos y Compactación de Agenda (`optimizadorHuecosAgenda.ts`):** Analiza la jornada diaria de cada especialista sobre las primitivas de `motorDisponibilidad.ts` para detectar huecos huérfanos (< duración mínima de servicio), calcular el índice de fragmentación y puntuar horarios candidatos (`evaluarCompactacionSlot`, `recomendarHorariosOptimos`) priorizando el cierre exacto de huecos y la utilización contigua.
 - **Motor de Sesiones Grupales, Talleres y Aforo Multi-Cupo (`sesionesGrupales.ts`):** Modela clases y talleres con capacidad compartida (`SesionGrupal`) e inscripciones multi-plaza (`InscripcionGrupal`) con tres estrategias ante cupo insuficiente (`RECHAZAR`, `ESPERA_COMPLETA` para grupos atómicos y `PARCIAL_CON_ESPERA`), tope de lista de espera, deduplicación por email y liberación de cupos por cancelación total/parcial con promoción automática por prioridad y FIFO. Tarifica por asiento en centavos enteros (descuentos porcentuales en puntos base y reparto de residuo sin deriva IEEE-754) con early-bird y tramos de descuento grupal apilables o excluyentes, orquestado por `ReservarCupoGrupalUseCase` con diagnósticos `CUPO_GRUPAL_INSUFICIENTE` y `SESION_GRUPAL_CERRADA`.
+- **Motor de Excepciones de Calendario, Feriados, Turnos Especiales y Aforo BPS (`excepcionesCalendario.ts`):** Resuelve horarios efectivos (`resolverHorarioEfectivoConExcepciones`, `MotorExcepcionesCalendario`) aplicando precedencia estricta entre cierres completos por feriado (`CIERRE_COMPLETO`), turnos especiales (`HORARIO_ESPECIAL`, con reemplazo/omisión de receso y habilitación en días inactivos), ausencias o PTO de especialistas (`alcance: "ESPECIALISTA"` con intersección contra la jornada del negocio), rangos multi-día y recurrencias anuales (incluyendo años bisiestos). Compacta bloqueos parciales solapados o contiguos (`fusionarBloqueosHorario`), aplica sobrescrituras de capacidad en puntos base enteros sin deriva flotante (`factorAforoBps`, `calcularAforoEfectivoBps`, cierre por aforo `0`), se integra directamente con `motorDisponibilidad.ts` (`parametrosMotorSlots`) y detecta citas activas impactadas (`detectarCitasImpactadas`) sugiriendo especialistas alternativos libres.
 - **Panel Administrativo del Negocio:**
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
@@ -225,6 +226,79 @@ if (simulacion.data?.elegible) {
   });
   // resultado.data?.desgloseFinanciero.cargoInmediatoCentavos | resultado.failure?.tipo
 }
+```
+
+---
+
+### Ejemplo: Excepciones de Calendario, Aforo en Puntos Base (BPS) y Citas Impactadas (`excepcionesCalendario.ts`)
+
+El motor [`excepcionesCalendario.ts`](src/features/reservas/domain/excepcionesCalendario.ts) evalúa feriados, turnos especiales, ventanas PTO de especialistas, fusión de bloqueos parciales y sobrescrituras de aforo en puntos base enteros (`10_000 bps = 100%`), produciendo tanto los parámetros listos para `calcularSlotsDisponibles` como el diagnóstico de citas afectadas (`detectarCitasImpactadas`):
+
+```ts
+import {
+  calcularSlotsDisponibles,
+  detectarCitasImpactadas,
+  resolverHorarioEfectivoConExcepciones,
+} from "@/features/reservas";
+
+// 1. Resolver jornada efectiva combinando turno especial, bloqueo parcial y aforo al 50% (5000 bps)
+const horarioEfectivo = resolverHorarioEfectivoConExcepciones({
+  fecha: "2026-12-24",
+  horarioSemanalNegocio: {
+    4: { abre: "09:00", cierra: "18:00", activo: true },
+  },
+  maxCitasDiaBase: 10,
+  excepciones: [
+    {
+      id: "nochebuena",
+      fecha: "2026-12-24",
+      tipo: "HORARIO_ESPECIAL",
+      motivo: "Jornada reducida Nochebuena",
+      abreEspecial: "09:00",
+      cierraEspecial: "14:00",
+      factorAforoBps: 5_000, // 50% -> maxCitasDiaEfectivo = 5
+    },
+    {
+      id: "pausa-equipo",
+      fecha: "2026-12-24",
+      tipo: "BLOQUEO_PARCIAL",
+      motivo: "Brindis operativo",
+      bloqueoInicio: "11:00",
+      bloqueoFin: "12:00",
+    },
+  ],
+});
+
+const slots = calcularSlotsDisponibles({
+  ...horarioEfectivo.parametrosMotorSlots,
+  duracionServicioMin: 60,
+  pasoMin: 60,
+});
+// slots === ["09:00", "10:00", "12:00", "13:00"]
+
+// 2. Detectar citas existentes impactadas por cierre, PTO o reducción de aforo
+const impacto = detectarCitasImpactadas({
+  fecha: "2026-12-24",
+  horarioSemanalNegocio: {
+    4: { abre: "09:00", cierra: "18:00", activo: true },
+  },
+  maxCitasDiaBase: 10,
+  excepciones: [
+    {
+      id: "nochebuena",
+      fecha: "2026-12-24",
+      tipo: "HORARIO_ESPECIAL",
+      motivo: "Jornada reducida Nochebuena",
+      abreEspecial: "09:00",
+      cierraEspecial: "14:00",
+    },
+  ],
+  citas: [
+    { id: "c-10", inicio: "10:00", fin: "11:00", estado: "confirmada" },
+    { id: "c-16", inicio: "16:00", fin: "17:00", estado: "confirmada" },
+  ],
+});
+// impacto.citasImpactadas[0] -> { citaId: "c-16", motivoPrincipal: "FUERA_DE_HORARIO_ESPECIAL", ... }
 ```
 
 ---
