@@ -25,6 +25,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor de Excepciones de Calendario, Feriados, Turnos Especiales y Aforo BPS (`excepcionesCalendario.ts`):** Resuelve horarios efectivos (`resolverHorarioEfectivoConExcepciones`, `MotorExcepcionesCalendario`) aplicando precedencia estricta entre cierres completos por feriado (`CIERRE_COMPLETO`), turnos especiales (`HORARIO_ESPECIAL`, con reemplazo/omisión de receso y habilitación en días inactivos), ausencias o PTO de especialistas (`alcance: "ESPECIALISTA"` con intersección contra la jornada del negocio), rangos multi-día y recurrencias anuales (incluyendo años bisiestos). Compacta bloqueos parciales solapados o contiguos (`fusionarBloqueosHorario`), aplica sobrescrituras de capacidad en puntos base enteros sin deriva flotante (`factorAforoBps`, `calcularAforoEfectivoBps`, cierre por aforo `0`), se integra directamente con `motorDisponibilidad.ts` (`parametrosMotorSlots`) y detecta citas activas impactadas (`detectarCitasImpactadas`) sugiriendo especialistas alternativos libres.
 - **Motor de Depósitos de Garantía, Retención por No-Show y Liquidación en Centavos (`depositosGarantia.ts` & `LiquidarDepositoCitaUseCase`):** Calcula anticipos requeridos en puntos base (`bps`) mediante aritmética entera `BigInt` sin deriva flotante (`calcularPorcentajeBpsCentavos`, `calcularDepositoRequerido`), gestiona exenciones por confiabilidad, recargos por reincidencia en `no-show`, topes mínimo/máximo y ventanas escalonadas de reembolso total/parcial con comisión administrativa (`liquidarDepositoCita`, `resumirLiquidacionesDeposito`). Garantiza conservación contable exacta (`aplicado + retenido + reembolsado + credito === depositoPagadoCentavos`) e idempotencia ante doble liquidación (`DEPOSITO_YA_LIQUIDADO`, `DEPOSITO_INSUFICIENTE`) a través de `LiquidarDepositoCitaUseCase` (con `previsualizar` y `execute`).
 - **Motor de Comisiones, Propinas y Liquidación a Especialistas (`comisionesEspecialistas.ts` & `LiquidarComisionesPeriodoUseCase`):** Calcula comisiones en centavos enteros mediante aritmética `BigInt` en puntos base (`bps`) y reconciliación de mayor residuo (Hamilton) sin deriva de centavos, garantizando el invariante exacto `ingresoBrutoCentavos === comisionEspecialistaCentavos + retencionClinicaCentavos + costoInsumosCentavos` por cita y en el consolidado del periodo (`LiquidacionEspecialistaPeriodo`). Soporta tramos marginales progresivos acumulativos, tasas fijas y overrides por servicio, deducción de insumos antes o después de comisión (`baseCalculo: "neto_insumos" | "bruto"`), reparto de propinas y pool de equipo (`distribuirPoolPropinas`, `liquidarComisionesEquipoPeriodo`), penalizaciones por inasistencia atribuibles al especialista (`penalizacionNoShowEspecialistaCentavos` con protección contra saldo negativo configurable vía `permitirSaldoNegativo`) y auditoría de conciliación. Orquestado por `LiquidarComisionesPeriodoUseCase` con modos `preview` / `liquidar`, validación de rangos ISO (`inicioIso <= finIso`), filtrado con diagnósticos tipados y bloqueo idempotente de doble liquidación (`COMISION_YA_LIQUIDADA`).
+- **Motor de Promociones, Early-Bird, Paquetes y Fidelidad (`motorPromociones.ts`):** Evalúa códigos promocionales normalizados, descuentos porcentuales en puntos base (`porcentaje_bps` con redondeo `HALF_UP`/`FLOOR`/`CEIL` en `BigInt`), bonos fijos en centavos (`monto_fijo_centavos`), descuentos por anticipación (`anticipacion` comparando `ahoraIso` vs `inicioIso`), combos multi-servicio (`paquete_servicios`) y beneficios por niveles de fidelidad, referidos o nuevos clientes (`fidelidad`). Valida ventanas de vigencia ISO 8601, topes globales y por cliente, subtotal mínimo, filtros por servicio/categoría/recurso, tope máximo de descuento (`topeDescuentoCentavos`), precedencia determinista entre reglas exclusivas y apilables (`MEJOR_BENEFICIO` o `PRIORIDAD_EXPLICITA`), piso monetario `>= 0` y pista de auditoría completa (`promocionesAplicadas`, `motivosRechazo`).
 - **Panel Administrativo del Negocio:**
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
@@ -365,6 +366,68 @@ if (preview.ok && !preview.data.diagnosticos.esPeriodoVacio) {
   });
   // resultado.ok -> resultado.data.liquidacionPeriodoId | !resultado.ok -> resultado.failure.tipo
 }
+```
+
+---
+
+### Ejemplo: Códigos Promocionales, Early-Bird, Paquetes y Fidelidad (`motorPromociones.ts`)
+
+El motor [`motorPromociones.ts`](src/features/reservas/domain/motorPromociones.ts) calcula descuentos en centavos enteros y puntos base (`bps`) sin deriva de punto flotante, validando vigencia, anticipación, topes de uso, elegibilidad y precedencia determinista entre promociones exclusivas y apilables:
+
+```ts
+import { MotorPromociones } from "@/features/reservas";
+
+const resultado = MotorPromociones.evaluar({
+  servicios: [
+    { servicioId: "srv-corte", nombre: "Corte", precioCentavos: 30_000, categoria: "cabello" },
+    { servicioId: "srv-facial", nombre: "Facial", precioCentavos: 50_000, categoria: "spa" },
+  ],
+  ahoraIso: "2026-12-20T10:00:00Z",
+  inicioIso: "2026-12-22T10:00:00Z", // 48h de anticipación
+  codigoPromocional: "  navidad20 ",
+  cliente: {
+    clienteId: "cli-01",
+    nivelFidelidad: "ORO",
+    citasCompletadas: 6,
+    esReferido: true,
+  },
+  estrategiaResolucion: "MEJOR_BENEFICIO",
+  modoCalculoStack: "CASCADA_SALDO",
+  promociones: [
+    {
+      id: "promo-early",
+      nombre: "Anticipación >=48h",
+      tipo: "anticipacion",
+      activa: true,
+      anticipacionMinimaHoras: 48,
+      porcentajeBps: 1_000, // 10%
+      apilable: true,
+      prioridad: 20,
+    },
+    {
+      id: "promo-oro",
+      nombre: "Fidelidad Oro",
+      tipo: "fidelidad",
+      activa: true,
+      nivelMinimoFidelidad: "ORO",
+      montoFijoCentavos: 5_000,
+      apilable: true,
+      prioridad: 10,
+    },
+    {
+      id: "promo-codigo",
+      nombre: "Código Navidad 20%",
+      tipo: "porcentaje_bps",
+      codigo: "NAVIDAD20",
+      activa: true,
+      porcentajeBps: 2_000,
+      topeDescuentoCentavos: 12_000,
+      apilable: false,
+      prioridad: 50,
+    },
+  ],
+});
+// resultado.ok && resultado.data -> subtotalCentavos: 80000, descuentoTotalCentavos: 13000, totalConDescuentoCentavos: 67000
 ```
 
 ---
