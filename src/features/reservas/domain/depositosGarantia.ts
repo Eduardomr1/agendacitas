@@ -403,3 +403,286 @@ export function calcularDepositoRequerido(
 }
 
 export { MS_POR_MINUTO };
+
+export type EventoLiquidacionDeposito =
+  | "ASISTIO"
+  | "CANCELACION_CLIENTE"
+  | "CANCELACION_NEGOCIO"
+  | "NO_SHOW"
+  | "REPROGRAMACION_APROBADA";
+
+export type VentanaReembolsoAplicada =
+  | "NO_APLICA"
+  | "REEMBOLSO_TOTAL"
+  | "REEMBOLSO_PARCIAL"
+  | "SIN_REEMBOLSO";
+
+export interface SolicitudLiquidacionDeposito {
+  readonly citaId: string;
+  readonly totalServicioCentavos: number;
+  readonly depositoPagadoCentavos: number;
+  readonly depositoRequeridoCentavos?: number;
+  readonly evento: EventoLiquidacionDeposito;
+  readonly inicioCita: Date;
+  readonly ocurridoEn: Date;
+  readonly politica: PoliticaDepositoGarantia;
+  readonly otorgarCreditoEnLugarDeReembolso?: boolean;
+}
+
+export interface ResultadoLiquidacionDeposito {
+  readonly citaId: string;
+  readonly evento: EventoLiquidacionDeposito;
+  readonly minutosAnticipacion: number;
+  readonly ventanaAplicada: VentanaReembolsoAplicada;
+  readonly totalServicioCentavos: number;
+  readonly depositoPagadoCentavos: number;
+  readonly montoAplicadoAlServicioCentavos: number;
+  readonly montoRetenidoNegocioCentavos: number;
+  readonly montoReembolsadoClienteCentavos: number;
+  readonly creditoFavorClienteCentavos: number;
+  readonly saldoPendienteCobroCentavos: number;
+  readonly comisionAdministrativaAplicadaCentavos: number;
+}
+
+export interface ResumenLiquidacionesDeposito {
+  readonly totalCitasLiquidadas: number;
+  readonly totalDepositosRecibidosCentavos: number;
+  readonly totalAplicadoAServicioCentavos: number;
+  readonly totalRetenidoNegocioCentavos: number;
+  readonly totalReembolsadoClientesCentavos: number;
+  readonly totalCreditoFavorClientesCentavos: number;
+  readonly totalSaldoPendienteCentavos: number;
+  readonly conteoPorEvento: Readonly<Record<EventoLiquidacionDeposito, number>>;
+  /** Proporción de depósitos retenidos o aplicados vs total recibido en puntos base (0..10000). */
+  readonly tasaRetencionAplicadaBps: number;
+}
+
+/**
+ * Liquida un depósito de garantía según el evento terminal o transición de la cita,
+ * garantizando en todos los casos el invariante contable estricto:
+ * `aplicado + retenido + reembolsado + credito === depositoPagadoCentavos`.
+ */
+export function liquidarDepositoCita(
+  solicitud: SolicitudLiquidacionDeposito
+): ResultadoDominioDeposito<ResultadoLiquidacionDeposito> {
+  const validacionPolitica = validarPoliticaDeposito(solicitud.politica);
+  if (!validacionPolitica.ok) {
+    return validacionPolitica;
+  }
+
+  const citaId = solicitud.citaId?.trim();
+  if (!citaId) {
+    return {
+      ok: false,
+      failure: crearFailure(
+        "DATOS_INVALIDOS",
+        "El identificador de la cita es obligatorio para liquidar el depósito."
+      ),
+    };
+  }
+
+  if (
+    !esEnteroNoNegativo(solicitud.totalServicioCentavos) ||
+    !esEnteroNoNegativo(solicitud.depositoPagadoCentavos)
+  ) {
+    return {
+      ok: false,
+      failure: crearFailure(
+        "DATOS_INVALIDOS",
+        "Los montos del servicio y depósito pagado deben ser enteros no negativos en centavos."
+      ),
+    };
+  }
+
+  if (
+    solicitud.depositoRequeridoCentavos !== undefined &&
+    !esEnteroNoNegativo(solicitud.depositoRequeridoCentavos)
+  ) {
+    return {
+      ok: false,
+      failure: crearFailure(
+        "DATOS_INVALIDOS",
+        "El depósito requerido debe ser un entero no negativo en centavos."
+      ),
+    };
+  }
+
+  if (
+    solicitud.depositoRequeridoCentavos !== undefined &&
+    solicitud.depositoPagadoCentavos < solicitud.depositoRequeridoCentavos
+  ) {
+    return {
+      ok: false,
+      failure: crearFailure(
+        "DEPOSITO_INSUFICIENTE",
+        "El depósito pagado es menor al mínimo requerido por la política de garantía.",
+        `pagado=${solicitud.depositoPagadoCentavos} < requerido=${solicitud.depositoRequeridoCentavos}`
+      ),
+    };
+  }
+
+  const inicioMs = solicitud.inicioCita?.getTime();
+  const ocurridoMs = solicitud.ocurridoEn?.getTime();
+  if (!Number.isFinite(inicioMs) || !Number.isFinite(ocurridoMs)) {
+    return {
+      ok: false,
+      failure: crearFailure(
+        "DATOS_INVALIDOS",
+        "Las fechas de inicio de cita y ocurrencia del evento deben ser válidas."
+      ),
+    };
+  }
+
+  const minutosAnticipacion = Math.floor((inicioMs - ocurridoMs) / MS_POR_MINUTO);
+  const {
+    totalServicioCentavos,
+    depositoPagadoCentavos,
+    evento,
+    politica,
+    otorgarCreditoEnLugarDeReembolso = false,
+  } = solicitud;
+
+  let montoAplicadoAlServicioCentavos = 0;
+  let montoRetenidoNegocioCentavos = 0;
+  let montoReembolsadoClienteCentavos = 0;
+  let creditoFavorClienteCentavos = 0;
+  let saldoPendienteCobroCentavos = 0;
+  let comisionAdministrativaAplicadaCentavos = 0;
+  let ventanaAplicada: VentanaReembolsoAplicada = "NO_APLICA";
+
+  if (evento === "ASISTIO") {
+    montoAplicadoAlServicioCentavos = Math.min(
+      depositoPagadoCentavos,
+      totalServicioCentavos
+    );
+    const excedente = depositoPagadoCentavos - montoAplicadoAlServicioCentavos;
+    if (otorgarCreditoEnLugarDeReembolso) {
+      creditoFavorClienteCentavos = excedente;
+    } else {
+      montoReembolsadoClienteCentavos = excedente;
+    }
+    saldoPendienteCobroCentavos =
+      totalServicioCentavos - montoAplicadoAlServicioCentavos;
+  } else if (evento === "CANCELACION_NEGOCIO") {
+    ventanaAplicada = "REEMBOLSO_TOTAL";
+    if (otorgarCreditoEnLugarDeReembolso) {
+      creditoFavorClienteCentavos = depositoPagadoCentavos;
+    } else {
+      montoReembolsadoClienteCentavos = depositoPagadoCentavos;
+    }
+  } else if (evento === "REPROGRAMACION_APROBADA") {
+    ventanaAplicada = "NO_APLICA";
+    creditoFavorClienteCentavos = depositoPagadoCentavos;
+  } else if (evento === "NO_SHOW") {
+    ventanaAplicada = "SIN_REEMBOLSO";
+    montoRetenidoNegocioCentavos = depositoPagadoCentavos;
+  } else {
+    // CANCELACION_CLIENTE
+    if (minutosAnticipacion >= politica.ventanaReembolsoTotalMin) {
+      ventanaAplicada = "REEMBOLSO_TOTAL";
+      if (otorgarCreditoEnLugarDeReembolso) {
+        creditoFavorClienteCentavos = depositoPagadoCentavos;
+      } else {
+        montoReembolsadoClienteCentavos = depositoPagadoCentavos;
+      }
+    } else if (minutosAnticipacion >= politica.ventanaReembolsoParcialMin) {
+      ventanaAplicada = "REEMBOLSO_PARCIAL";
+      const modo = politica.modoRedondeo ?? "HALF_UP";
+      const reembolsoBruto = calcularPorcentajeBpsCentavos(
+        depositoPagadoCentavos,
+        politica.porcentajeReembolsoParcialBps,
+        modo
+      );
+      const comisionConfig = politica.comisionAdministrativaCentavos ?? 0;
+      comisionAdministrativaAplicadaCentavos = Math.min(
+        reembolsoBruto,
+        comisionConfig
+      );
+      const devolucionNeta =
+        reembolsoBruto - comisionAdministrativaAplicadaCentavos;
+
+      if (otorgarCreditoEnLugarDeReembolso) {
+        creditoFavorClienteCentavos = devolucionNeta;
+      } else {
+        montoReembolsadoClienteCentavos = devolucionNeta;
+      }
+      montoRetenidoNegocioCentavos = depositoPagadoCentavos - devolucionNeta;
+    } else {
+      ventanaAplicada = "SIN_REEMBOLSO";
+      montoRetenidoNegocioCentavos = depositoPagadoCentavos;
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      citaId,
+      evento,
+      minutosAnticipacion,
+      ventanaAplicada,
+      totalServicioCentavos,
+      depositoPagadoCentavos,
+      montoAplicadoAlServicioCentavos,
+      montoRetenidoNegocioCentavos,
+      montoReembolsadoClienteCentavos,
+      creditoFavorClienteCentavos,
+      saldoPendienteCobroCentavos,
+      comisionAdministrativaAplicadaCentavos,
+    },
+  };
+}
+
+/**
+ * Consolida métricas contables multi-cita en centavos enteros sin deriva flotante.
+ */
+export function resumirLiquidacionesDeposito(
+  liquidaciones: readonly ResultadoLiquidacionDeposito[]
+): ResumenLiquidacionesDeposito {
+  const conteoPorEvento: Record<EventoLiquidacionDeposito, number> = {
+    ASISTIO: 0,
+    CANCELACION_CLIENTE: 0,
+    CANCELACION_NEGOCIO: 0,
+    NO_SHOW: 0,
+    REPROGRAMACION_APROBADA: 0,
+  };
+
+  let totalDepositosRecibidosCentavos = 0;
+  let totalAplicadoAServicioCentavos = 0;
+  let totalRetenidoNegocioCentavos = 0;
+  let totalReembolsadoClientesCentavos = 0;
+  let totalCreditoFavorClientesCentavos = 0;
+  let totalSaldoPendienteCentavos = 0;
+
+  for (const liq of liquidaciones) {
+    conteoPorEvento[liq.evento] += 1;
+    totalDepositosRecibidosCentavos += liq.depositoPagadoCentavos;
+    totalAplicadoAServicioCentavos += liq.montoAplicadoAlServicioCentavos;
+    totalRetenidoNegocioCentavos += liq.montoRetenidoNegocioCentavos;
+    totalReembolsadoClientesCentavos += liq.montoReembolsadoClienteCentavos;
+    totalCreditoFavorClientesCentavos += liq.creditoFavorClienteCentavos;
+    totalSaldoPendienteCentavos += liq.saldoPendienteCobroCentavos;
+  }
+
+  const ingresosAsegurados =
+    totalAplicadoAServicioCentavos + totalRetenidoNegocioCentavos;
+  const tasaRetencionAplicadaBps =
+    totalDepositosRecibidosCentavos === 0
+      ? 0
+      : Number(
+          (BigInt(ingresosAsegurados) * BigInt(BPS_BASE) +
+            BigInt(totalDepositosRecibidosCentavos) / 2n) /
+            BigInt(totalDepositosRecibidosCentavos)
+        );
+
+  return {
+    totalCitasLiquidadas: liquidaciones.length,
+    totalDepositosRecibidosCentavos,
+    totalAplicadoAServicioCentavos,
+    totalRetenidoNegocioCentavos,
+    totalReembolsadoClientesCentavos,
+    totalCreditoFavorClientesCentavos,
+    totalSaldoPendienteCentavos,
+    conteoPorEvento,
+    tasaRetencionAplicadaBps,
+  };
+}
