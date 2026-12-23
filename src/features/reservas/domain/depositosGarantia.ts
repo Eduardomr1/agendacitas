@@ -111,9 +111,9 @@ export function calcularPorcentajeBpsCentavos(
   if (modo === "FLOOR") {
     resultado = numerador / base;
   } else if (modo === "CEIL") {
-    resultado = (numerador + base - 1n) / base;
+    resultado = (numerador + base - BigInt(1)) / base;
   } else {
-    resultado = (numerador + base / 2n) / base;
+    resultado = (numerador + base / BigInt(2)) / base;
   }
 
   return Number(resultado);
@@ -670,7 +670,7 @@ export function resumirLiquidacionesDeposito(
       ? 0
       : Number(
           (BigInt(ingresosAsegurados) * BigInt(BPS_BASE) +
-            BigInt(totalDepositosRecibidosCentavos) / 2n) /
+            BigInt(totalDepositosRecibidosCentavos) / BigInt(2)) /
             BigInt(totalDepositosRecibidosCentavos)
         );
 
