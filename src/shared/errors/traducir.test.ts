@@ -87,6 +87,8 @@ describe("Traducción de Errores de Base de Datos a Failure", () => {
     const politica = crearFailure("FUERA_VENTANA_POLITICA", "Menos de 24h");
     const cupoGrupal = crearFailure("CUPO_GRUPAL_INSUFICIENTE", "Sin cupos suficientes");
     const sesionCerrada = crearFailure("SESION_GRUPAL_CERRADA", "Sesión cerrada");
+    const depositoInsuficiente = crearFailure("DEPOSITO_INSUFICIENTE", "Depósito insuficiente");
+    const depositoLiquidado = crearFailure("DEPOSITO_YA_LIQUIDADO", "Depósito ya liquidado");
 
     expect(esFailureTransitorio(red)).toBe(true);
     expect(esFailureDeReglaNegocio(red)).toBe(false);
@@ -95,6 +97,8 @@ describe("Traducción de Errores de Base de Datos a Failure", () => {
     expect(esFailureDeReglaNegocio(politica)).toBe(true);
     expect(esFailureDeReglaNegocio(cupoGrupal)).toBe(true);
     expect(esFailureDeReglaNegocio(sesionCerrada)).toBe(true);
+    expect(esFailureDeReglaNegocio(depositoInsuficiente)).toBe(true);
+    expect(esFailureDeReglaNegocio(depositoLiquidado)).toBe(true);
     expect(esFailureTransitorio(bloqueada)).toBe(false);
   });
 });
