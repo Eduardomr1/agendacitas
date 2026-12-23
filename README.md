@@ -24,11 +24,12 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor de Sesiones Grupales, Talleres y Aforo Multi-Cupo (`sesionesGrupales.ts`):** Modela clases y talleres con capacidad compartida (`SesionGrupal`) e inscripciones multi-plaza (`InscripcionGrupal`) con tres estrategias ante cupo insuficiente (`RECHAZAR`, `ESPERA_COMPLETA` para grupos atómicos y `PARCIAL_CON_ESPERA`), tope de lista de espera, deduplicación por email y liberación de cupos por cancelación total/parcial con promoción automática por prioridad y FIFO. Tarifica por asiento en centavos enteros (descuentos porcentuales en puntos base y reparto de residuo sin deriva IEEE-754) con early-bird y tramos de descuento grupal apilables o excluyentes, orquestado por `ReservarCupoGrupalUseCase` con diagnósticos `CUPO_GRUPAL_INSUFICIENTE` y `SESION_GRUPAL_CERRADA`.
 - **Motor de Excepciones de Calendario, Feriados, Turnos Especiales y Aforo BPS (`excepcionesCalendario.ts`):** Resuelve horarios efectivos (`resolverHorarioEfectivoConExcepciones`, `MotorExcepcionesCalendario`) aplicando precedencia estricta entre cierres completos por feriado (`CIERRE_COMPLETO`), turnos especiales (`HORARIO_ESPECIAL`, con reemplazo/omisión de receso y habilitación en días inactivos), ausencias o PTO de especialistas (`alcance: "ESPECIALISTA"` con intersección contra la jornada del negocio), rangos multi-día y recurrencias anuales (incluyendo años bisiestos). Compacta bloqueos parciales solapados o contiguos (`fusionarBloqueosHorario`), aplica sobrescrituras de capacidad en puntos base enteros sin deriva flotante (`factorAforoBps`, `calcularAforoEfectivoBps`, cierre por aforo `0`), se integra directamente con `motorDisponibilidad.ts` (`parametrosMotorSlots`) y detecta citas activas impactadas (`detectarCitasImpactadas`) sugiriendo especialistas alternativos libres.
 - **Motor de Depósitos de Garantía, Retención por No-Show y Liquidación en Centavos (`depositosGarantia.ts` & `LiquidarDepositoCitaUseCase`):** Calcula anticipos requeridos en puntos base (`bps`) mediante aritmética entera `BigInt` sin deriva flotante (`calcularPorcentajeBpsCentavos`, `calcularDepositoRequerido`), gestiona exenciones por confiabilidad, recargos por reincidencia en `no-show`, topes mínimo/máximo y ventanas escalonadas de reembolso total/parcial con comisión administrativa (`liquidarDepositoCita`, `resumirLiquidacionesDeposito`). Garantiza conservación contable exacta (`aplicado + retenido + reembolsado + credito === depositoPagadoCentavos`) e idempotencia ante doble liquidación (`DEPOSITO_YA_LIQUIDADO`, `DEPOSITO_INSUFICIENTE`) a través de `LiquidarDepositoCitaUseCase` (con `previsualizar` y `execute`).
+- **Motor de Comisiones, Propinas y Liquidación a Especialistas (`comisionesEspecialistas.ts` & `LiquidarComisionesPeriodoUseCase`):** Calcula comisiones en centavos enteros mediante aritmética `BigInt` en puntos base (`bps`) y reconciliación de mayor residuo (Hamilton) sin deriva de centavos, garantizando el invariante exacto `ingresoBrutoCentavos === comisionEspecialistaCentavos + retencionClinicaCentavos + costoInsumosCentavos` por cita y en el consolidado del periodo (`LiquidacionEspecialistaPeriodo`). Soporta tramos marginales progresivos acumulativos, tasas fijas y overrides por servicio, deducción de insumos antes o después de comisión (`baseCalculo: "neto_insumos" | "bruto"`), reparto de propinas y pool de equipo (`distribuirPoolPropinas`, `liquidarComisionesEquipoPeriodo`), penalizaciones por inasistencia atribuibles al especialista (`penalizacionNoShowEspecialistaCentavos` con protección contra saldo negativo configurable vía `permitirSaldoNegativo`) y auditoría de conciliación. Orquestado por `LiquidarComisionesPeriodoUseCase` con modos `preview` / `liquidar`, validación de rangos ISO (`inicioIso <= finIso`), filtrado con diagnósticos tipados y bloqueo idempotente de doble liquidación (`COMISION_YA_LIQUIDADA`).
 - **Panel Administrativo del Negocio:**
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
   - **Agenda en Tiempo Real:** Monitor de citas con filtros de estado (`confirmada`, `completada`, `cancelada`) y acciones directas.
-- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `FUERA_VENTANA_POLITICA`, `LIMITE_REPROGRAMACIONES`, `FECHA_BLOQUEADA`, `FUERA_DE_HORARIO_LABORAL`, `SIN_RECURSO_FISICO_DISPONIBLE`, `CUPO_GRUPAL_INSUFICIENTE`, `SESION_GRUPAL_CERRADA`, `DEPOSITO_INSUFICIENTE`, `DEPOSITO_YA_LIQUIDADO`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
+- **Manejo Seguro de Errores con `Failure`:** Mapeo de errores de Postgres/Supabase a tipos semánticos amigables (`HORARIO_OCUPADO`, `SIN_CONEXION`, `DATOS_INVALIDOS`, `FUERA_VENTANA_POLITICA`, `LIMITE_REPROGRAMACIONES`, `FECHA_BLOQUEADA`, `FUERA_DE_HORARIO_LABORAL`, `SIN_RECURSO_FISICO_DISPONIBLE`, `CUPO_GRUPAL_INSUFICIENTE`, `SESION_GRUPAL_CERRADA`, `DEPOSITO_INSUFICIENTE`, `DEPOSITO_YA_LIQUIDADO`, `COMISION_YA_LIQUIDADA`), protegiendo a la interfaz de exponer detalles técnicos o códigos de base de datos.
 - **Design System Propio:** Componentes accesibles construidos desde cero (`ACButton`, `ACInput`, `ACCard`) respetando lineamientos de accesibilidad web (tamaños táctiles mínimos de 44px, estados de carga y feedback visual).
 
 ---
@@ -300,6 +301,70 @@ const impacto = detectarCitasImpactadas({
   ],
 });
 // impacto.citasImpactadas[0] -> { citaId: "c-16", motivoPrincipal: "FUERA_DE_HORARIO_ESPECIAL", ... }
+```
+
+---
+
+### Ejemplo: Comisiones Escalonadas, Propinas y Liquidación de Periodo (`comisionesEspecialistas.ts` & `LiquidarComisionesPeriodoUseCase`)
+
+El motor [`comisionesEspecialistas.ts`](src/features/reservas/domain/comisionesEspecialistas.ts) junto con el caso de uso [`LiquidarComisionesPeriodoUseCase`](src/features/reservas/domain/usecases/LiquidarComisionesPeriodoUseCase.ts) liquidan comisiones progresivas marginales, deducciones de insumos (`bruto` vs `neto_insumos`), pools de propinas y penalizaciones del especialista en centavos enteros con reconciliación Hamilton sin deriva:
+
+```ts
+import {
+  LiquidarComisionesPeriodoUseCase,
+  MotorComisionesEspecialistas,
+} from "@/features/reservas";
+
+const politica = {
+  esquema: {
+    tipo: "ESCALONADA_MARGINAL" as const,
+    tramos: [
+      { hastaCentavos: 100_000, tasaBps: 4000 }, // 0..100,000 centavos @ 40%
+      { hastaCentavos: 300_000, tasaBps: 4500 }, // 100,001..300,000 centavos @ 45%
+      { hastaCentavos: null, tasaBps: 5000 },    // >300,000 centavos @ 50%
+    ],
+  },
+  baseCalculo: "neto_insumos" as const,
+  tasasPorServicioBps: { "srv-botox": 3000 }, // override del 30%
+  participacionEspecialistaPropinaBps: 8000,  // 80% directa + 20% al pool
+  permitirSaldoNegativo: false,
+};
+
+// 1. Cálculo puro de periodo con conciliación exacta de centavos
+const liq = MotorComisionesEspecialistas.calcularEspecialistaPeriodo({
+  especialistaId: "esp-ana",
+  politica,
+  citas: [
+    {
+      citaId: "c-1",
+      especialistaId: "esp-ana",
+      servicioId: "srv-facial",
+      fechaIso: "2026-12-04T10:00:00Z",
+      ingresoBrutoCentavos: 120_000,
+      costoInsumosCentavos: 20_000, // base neta: 100,000 @ 40% = 40,000
+      propinaCentavos: 5_000,
+    },
+  ],
+});
+// liq.ok && liq.data.auditoria.conciliado === true
+
+// 2. Orquestación idempotente de periodo (preview vs liquidar) con bloqueo COMISION_YA_LIQUIDADA
+const useCase = new LiquidarComisionesPeriodoUseCase(comisionesPort);
+const preview = await useCase.previsualizar({
+  negocioId: "neg-clinica",
+  inicioIso: "2026-12-01",
+  finIso: "2026-12-15",
+  politicaPorDefecto: politica,
+});
+if (preview.ok && !preview.data.diagnosticos.esPeriodoVacio) {
+  const resultado = await useCase.liquidar({
+    negocioId: "neg-clinica",
+    inicioIso: "2026-12-01",
+    finIso: "2026-12-15",
+    politicaPorDefecto: politica,
+  });
+  // resultado.ok -> resultado.data.liquidacionPeriodoId | !resultado.ok -> resultado.failure.tipo
+}
 ```
 
 ---
