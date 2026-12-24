@@ -15,6 +15,7 @@ export * from "./domain/excepcionesCalendario";
 export * from "./domain/depositosGarantia";
 export * from "./domain/comisionesEspecialistas";
 export * from "./domain/motorPromociones";
+export * from "./domain/retencionClientes";
 export * from "./domain/usecases/AsignarEspecialistaOptimoUseCase";
 export * from "./domain/usecases/CotizarReservaUseCase";
 export * from "./domain/usecases/PlanificarRecordatoriosCitaUseCase";
