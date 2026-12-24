@@ -26,6 +26,7 @@ Diseñada bajo los principios de **Clean Architecture** (Domain, Data, Presentat
 - **Motor de Depósitos de Garantía, Retención por No-Show y Liquidación en Centavos (`depositosGarantia.ts` & `LiquidarDepositoCitaUseCase`):** Calcula anticipos requeridos en puntos base (`bps`) mediante aritmética entera `BigInt` sin deriva flotante (`calcularPorcentajeBpsCentavos`, `calcularDepositoRequerido`), gestiona exenciones por confiabilidad, recargos por reincidencia en `no-show`, topes mínimo/máximo y ventanas escalonadas de reembolso total/parcial con comisión administrativa (`liquidarDepositoCita`, `resumirLiquidacionesDeposito`). Garantiza conservación contable exacta (`aplicado + retenido + reembolsado + credito === depositoPagadoCentavos`) e idempotencia ante doble liquidación (`DEPOSITO_YA_LIQUIDADO`, `DEPOSITO_INSUFICIENTE`) a través de `LiquidarDepositoCitaUseCase` (con `previsualizar` y `execute`).
 - **Motor de Comisiones, Propinas y Liquidación a Especialistas (`comisionesEspecialistas.ts` & `LiquidarComisionesPeriodoUseCase`):** Calcula comisiones en centavos enteros mediante aritmética `BigInt` en puntos base (`bps`) y reconciliación de mayor residuo (Hamilton) sin deriva de centavos, garantizando el invariante exacto `ingresoBrutoCentavos === comisionEspecialistaCentavos + retencionClinicaCentavos + costoInsumosCentavos` por cita y en el consolidado del periodo (`LiquidacionEspecialistaPeriodo`). Soporta tramos marginales progresivos acumulativos, tasas fijas y overrides por servicio, deducción de insumos antes o después de comisión (`baseCalculo: "neto_insumos" | "bruto"`), reparto de propinas y pool de equipo (`distribuirPoolPropinas`, `liquidarComisionesEquipoPeriodo`), penalizaciones por inasistencia atribuibles al especialista (`penalizacionNoShowEspecialistaCentavos` con protección contra saldo negativo configurable vía `permitirSaldoNegativo`) y auditoría de conciliación. Orquestado por `LiquidarComisionesPeriodoUseCase` con modos `preview` / `liquidar`, validación de rangos ISO (`inicioIso <= finIso`), filtrado con diagnósticos tipados y bloqueo idempotente de doble liquidación (`COMISION_YA_LIQUIDADA`).
 - **Motor de Promociones, Early-Bird, Paquetes y Fidelidad (`motorPromociones.ts`):** Evalúa códigos promocionales normalizados, descuentos porcentuales en puntos base (`porcentaje_bps` con redondeo `HALF_UP`/`FLOOR`/`CEIL` en `BigInt`), bonos fijos en centavos (`monto_fijo_centavos`), descuentos por anticipación (`anticipacion` comparando `ahoraIso` vs `inicioIso`), combos multi-servicio (`paquete_servicios`) y beneficios por niveles de fidelidad, referidos o nuevos clientes (`fidelidad`). Valida ventanas de vigencia ISO 8601, topes globales y por cliente, subtotal mínimo, filtros por servicio/categoría/recurso, tope máximo de descuento (`topeDescuentoCentavos`), precedencia determinista entre reglas exclusivas y apilables (`MEJOR_BENEFICIO` o `PRIORIDAD_EXPLICITA`), piso monetario `>= 0` y pista de auditoría completa (`promocionesAplicadas`, `motivosRechazo`).
+- **Motor de Retención de Clientes, Cadencia de Reagendamiento y Cohortes VIP (`retencionClientes.ts`):** Analiza la frecuencia real de visitas por cliente frente al ciclo esperado por servicio (`cicloServicioDias`, `ciclosPorServicio`, `cicloEsperadoPersonalizadoDias`), calcula puntajes deterministas de riesgo de abandono (`0..10000 bps` y escala `0..100`) con factores explicables, segmenta clientes en cinco cohortes (`ACTIVO_VIP`, `EN_VENTANA_REAGENDAMIENTO`, `EN_RIESGO`, `DORMIDO`, `PERDIDO`), consolida LTV neto histórico y en riesgo en centavos enteros mediante aritmética `BigInt` sin deriva flotante y genera una cola priorizada de acciones e incentivos de reactivación (`CONTACTO_CONCIERGE_VIP`, `RECORDATORIO_REAGENDAMIENTO`, `SEGUIMIENTO_NO_SHOW`, `INCENTIVO_REGRESO`).
 - **Panel Administrativo del Negocio:**
   - **Catálogo de Servicios:** Creación, edición, activación/desactivación y fijación de precios en centavos para precisión monetaria.
   - **Horarios Laborales:** Configuración de rangos de apertura y cierre por día de la semana.
@@ -428,6 +429,43 @@ const resultado = MotorPromociones.evaluar({
   ],
 });
 // resultado.ok && resultado.data -> subtotalCentavos: 80000, descuentoTotalCentavos: 13000, totalConDescuentoCentavos: 67000
+```
+
+---
+
+### Ejemplo: Retención de Clientes, Cadencia de Reagendamiento y Cohortes VIP (`retencionClientes.ts`)
+
+El motor [`retencionClientes.ts`](src/features/reservas/domain/retencionClientes.ts) mide la cadencia histórica frente al ciclo esperado por servicio, calcula el riesgo de abandono (`churn`) en puntos base (`0..10000 bps`), agrega el LTV neto en centavos enteros con conservación exacta entre segmentos y prioriza la cola de reactivación:
+
+```ts
+import { MotorRetencionClientes } from "@/features/reservas";
+
+const reporte = MotorRetencionClientes.analizarCohortes({
+  ahoraIso: "2026-12-24T10:00:00Z",
+  politica: {
+    ciclosPorServicio: { "srv-barba": 14, "srv-corte": 30 },
+  },
+  clientes: [
+    {
+      clienteId: "cli-vip",
+      nombre: "Sofía Herrera",
+      citas: [
+        { citaId: "c-1", servicioId: "srv-corte", fechaIso: "2026-09-10T10:00:00Z", estado: "COMPLETADA", montoPagadoCentavos: 60_000 },
+        { citaId: "c-2", servicioId: "srv-corte", fechaIso: "2026-10-10T10:00:00Z", estado: "COMPLETADA", montoPagadoCentavos: 60_000 },
+        { citaId: "c-3", servicioId: "srv-corte", fechaIso: "2026-11-10T10:00:00Z", estado: "COMPLETADA", montoPagadoCentavos: 60_000 },
+        { citaId: "c-4", servicioId: "srv-corte", fechaIso: "2026-12-12T10:00:00Z", estado: "COMPLETADA", montoPagadoCentavos: 60_000 },
+      ],
+    },
+    {
+      clienteId: "cli-riesgo",
+      nombre: "Diego Pérez",
+      citas: [
+        { citaId: "c-5", servicioId: "srv-barba", fechaIso: "2026-12-01T10:00:00Z", estado: "COMPLETADA", montoPagadoCentavos: 25_000 },
+      ],
+    },
+  ],
+});
+// reporte.ok && reporte.data -> ltvTotalCohorteCentavos: 265000, colaReactivacionPriorizada[0].clienteId === "cli-riesgo"
 ```
 
 ---
